@@ -1258,10 +1258,42 @@ class Speedtest(object):
 
         return self.config
 
+    def _read_directory(self, url, use_json):
+        """Read a nearby-server directory or a legacy XML fallback."""
+        headers = {}
+        if gzip:
+            headers['Accept-Encoding'] = 'gzip'
+        request = build_request(url, headers=headers, secure=self._secure)
+        response, error = catch_request(request, opener=self._opener)
+        if error:
+            raise ServersRetrievalError(error)
+
+        stream = None
+        try:
+            if int(response.code) != 200:
+                raise ServersRetrievalError('HTTP %s' % response.code)
+            stream = get_response_stream(response)
+            body = stream.read()
+        finally:
+            if stream is not None and stream is not response:
+                stream.close()
+            response.close()
+
+        if use_json:
+            rows = json.loads(body.decode('utf-8'))
+            if not isinstance(rows, list):
+                raise ServersRetrievalError('Expected a list of servers')
+            return rows
+
+        if ET is not None:
+            root = ET.fromstring(body)
+            return [node.attrib for node in etree_iter(root, 'server')]
+        root = DOM.parseString(body)
+        return [dict(node.attributes.items())
+                for node in root.getElementsByTagName('server')]
+
     def get_servers(self, servers=None, exclude=None):
-        """Retrieve a the list of speedtest.net servers, optionally filtered
-        to servers matching those specified in the ``servers`` argument
-        """
+        """Find nearby servers, optionally filtered by server ID."""
         if servers is None:
             servers = []
 
@@ -1281,103 +1313,73 @@ class Speedtest(object):
                         '%s is an invalid server type, must be int' % s
                     )
 
-        urls = [
-            '://www.speedtest.net/speedtest-servers-static.php',
-            '://c.speedtest.net/speedtest-servers-static.php',
-            '://www.speedtest.net/speedtest-servers.php',
-            '://c.speedtest.net/speedtest-servers.php',
-        ]
-
-        headers = {}
-        if gzip:
-            headers['Accept-Encoding'] = 'gzip'
+        directories = []
+        if json is not None and HTTPSConnection is not None:
+            directories.append((
+                'https://www.speedtest.net/api/js/servers?engine=js&limit=50',
+                True
+            ))
+        for path in ('c.speedtest.net/speedtest-servers.php',
+                     'www.speedtest.net/speedtest-servers.php',
+                     'c.speedtest.net/speedtest-servers-static.php',
+                     'www.speedtest.net/speedtest-servers-static.php'):
+            directories.append(('://%s?threads=%s' % (
+                path, self.config['threads']['download']), False))
 
         errors = []
-        for url in urls:
+        found_directory = False
+        for url, use_json in directories:
             try:
-                request = build_request(
-                    '%s?threads=%s' % (url,
-                                       self.config['threads']['download']),
-                    headers=headers,
-                    secure=self._secure
-                )
-                uh, e = catch_request(request, opener=self._opener)
-                if e:
-                    raise ServersRetrievalError(e)
+                rows = self._read_directory(url, use_json)
+            except (ServersRetrievalError, IOError, OSError, EOFError,
+                    HTTPException, ValueError, SyntaxError,
+                    xml.parsers.expat.ExpatError):
+                errors.append('%s: %s' % (url, get_exception()))
+                continue
 
-                stream = None
+            candidates = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
                 try:
-                    if int(uh.code) != 200:
-                        raise ServersRetrievalError('HTTP %s' % uh.code)
-                    stream = get_response_stream(uh)
-                    serversxml = stream.read()
-                finally:
-                    if stream is not None and stream is not uh:
-                        stream.close()
-                    uh.close()
-
-                printer('Servers XML:\n%s' % serversxml, debug=True)
-
-                try:
-                    try:
-                        try:
-                            root = ET.fromstring(serversxml)
-                        except ET.ParseError:
-                            e = get_exception()
-                            raise SpeedtestServersError(
-                                'Malformed speedtest.net server list: %s' % e
-                            )
-                        elements = etree_iter(root, 'server')
-                    except AttributeError:
-                        try:
-                            root = DOM.parseString(serversxml)
-                        except ExpatError:
-                            e = get_exception()
-                            raise SpeedtestServersError(
-                                'Malformed speedtest.net server list: %s' % e
-                            )
-                        elements = root.getElementsByTagName('server')
-                except (SyntaxError, xml.parsers.expat.ExpatError):
-                    raise ServersRetrievalError()
-
-                for server in elements:
-                    try:
-                        attrib = server.attrib
-                    except AttributeError:
-                        attrib = dict(list(server.attributes.items()))
-
-                    if servers and int(attrib.get('id')) not in servers:
+                    server_id = int(row['id'])
+                    lat, lon = float(row['lat']), float(row['lon'])
+                    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                         continue
-
-                    if (int(attrib.get('id')) in self.config['ignore_servers']
-                            or int(attrib.get('id')) in exclude):
+                    parts = urlparse(row['url'])
+                    if parts[0] not in ('http', 'https') or not parts[1]:
                         continue
+                    d = distance(self.lat_lon, (lat, lon))
+                except (KeyError, ValueError, TypeError, AttributeError,
+                        OverflowError):
+                    continue
+                found_directory = True
+                if ((servers and server_id not in servers) or
+                        server_id in self.config['ignore_servers'] or
+                        server_id in exclude):
+                    continue
+                row.setdefault('name', parts[1])
+                row.setdefault('country', 'Unknown')
+                row.setdefault('sponsor', parts[1])
+                row['d'] = d
+                candidates.setdefault(d, []).append(row)
 
-                    try:
-                        d = distance(self.lat_lon,
-                                     (float(attrib.get('lat')),
-                                      float(attrib.get('lon'))))
-                    except Exception:
-                        continue
+            if not candidates:
+                errors.append('%s: no usable servers' % url)
+                continue
 
-                    attrib['d'] = d
-
-                    try:
-                        self.servers[d].append(attrib)
-                    except KeyError:
-                        self.servers[d] = [attrib]
-
+            # A cached directory can belong to another region. Check other
+            # sources if even the nearest server is far away, retaining the
+            # closest valid list for users in sparsely served locations.
+            if not self.servers or min(candidates) < min(self.servers):
+                self.servers = candidates
+            if servers or min(candidates) <= 100:
                 break
 
-            except (ServersRetrievalError, SpeedtestServersError, IOError,
-                    OSError, EOFError, HTTPException):
-                errors.append('%s: %s' % (request.get_full_url(),
-                                          get_exception()))
-        else:
+        if not self.servers:
+            if found_directory and (servers or exclude):
+                raise NoMatchedServers()
             raise ServersRetrievalError('; '.join(errors))
-
-        if (servers or exclude) and not self.servers:
-            raise NoMatchedServers()
 
         return self.servers
 

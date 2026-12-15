@@ -14,7 +14,8 @@ class ServerTests(unittest.TestCase):
         self.client._timeout = 2.5
         self.client._secure = True
         self.client._opener = Mock()
-        self.client.config = {'threads': {'download': 2}}
+        self.client.config = {'threads': {'download': 2}, 'ignore_servers': []}
+        self.client.lat_lon = (50.08, 14.42)
         self.client.results = Mock()
         self.server = {'url': 'https://example.org/upload.php'}
 
@@ -80,17 +81,17 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.client.results.ping, 20)
 
     def test_fallback_after_malformed_list(self):
-        self.client.config['ignore_servers'] = []
         self.client.lat_lon = (0, 0)
         self.client._best = self.server
         self.client.closest = [self.server]
         bad = Mock(code=200)
         bad.read.return_value = b'<broken'
+        unavailable = OSError('unavailable')
         good = Mock(code=200)
         good.read.return_value = (
             b'<servers><server id="1" lat="0" lon="0" '
             b'url="https://example.org/upload.php"/></servers>')
-        self.client._opener.open.side_effect = [bad, good]
+        self.client._opener.open.side_effect = [unavailable, bad, good]
         self.client.get_servers()
         self.assertEqual(self.client._best, {})
         self.assertEqual(self.client.get_closest_servers()[0]['id'], '1')
@@ -102,6 +103,58 @@ class ServerTests(unittest.TestCase):
         with self.assertRaises(speedtest.ServersRetrievalError):
             self.client.get_servers()
         calls = self.client._opener.open.call_args_list
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
         for call in calls:
             self.assertEqual(call.args[0].type, 'https')
+
+    def directory(self, body):
+        response = Mock(code=200)
+        response.read.return_value = body
+        return response
+
+    def test_nearby_directory_first(self):
+        opener = self.client._opener.open
+        opener.return_value = self.directory(
+            b'[{"id":"1","url":"http://example.org/upload.php",'
+            b'"lat":"50.08","lon":"14.42","name":"Prague"}]')
+        self.client.get_servers()
+        closest = self.client.get_closest_servers()
+        self.assertEqual(closest[0]['name'], 'Prague')
+        opener.assert_called_once()
+        self.assertIn('/api/js/servers?', opener.call_args.args[0].full_url)
+
+    def test_distant_directory_retried(self):
+        distant = self.directory(
+            b'[{"id":"2","url":"http://example.org/upload.php",'
+            b'"lat":"49.84","lon":"24.03","name":"Lviv"}]')
+        local = self.directory(
+            b'<servers><server id="1" lat="50.08" lon="14.42" '
+            b'url="http://example.org/upload.php" name="Prague"/></servers>')
+        self.client._opener.open.side_effect = [distant, local]
+        self.client.get_servers()
+        closest = self.client.get_closest_servers()
+        self.assertEqual(closest[0]['name'], 'Prague')
+
+    def test_sparse_region_keeps_closest_available_list(self):
+        self.client.lat_lon = (0, 0)
+        far = self.directory(
+            b'[{"id":"1","url":"http://example.org/upload.php",'
+            b'"lat":"10","lon":"0"}]')
+        closer = self.directory(
+            b'<servers><server id="2" lat="3" lon="0" '
+            b'url="http://example.org/upload.php"/></servers>')
+        self.client._opener.open.side_effect = [
+            far, closer, OSError(), OSError(), OSError()]
+        self.client.get_servers()
+        self.assertEqual(self.client.get_closest_servers()[0]['id'], '2')
+
+    def test_explicit_distant_server_in_fallback(self):
+        first = self.directory(
+            b'[{"id":"1","url":"http://example.org/upload.php",'
+            b'"lat":"50.08","lon":"14.42"}]')
+        second = self.directory(
+            b'<servers><server id="2" lat="3" lon="0" '
+            b'url="http://example.org/upload.php"/></servers>')
+        self.client._opener.open.side_effect = [first, second]
+        self.client.get_servers(servers=[2])
+        self.assertEqual(self.client.get_closest_servers()[0]['id'], '2')
