@@ -92,9 +92,9 @@ except ImportError:
                                 HTTPErrorProcessor, OpenerDirector)
 
 try:
-    from httplib import HTTPConnection, BadStatusLine
+    from httplib import HTTPConnection, BadStatusLine, HTTPException
 except ImportError:
-    from http.client import HTTPConnection, BadStatusLine
+    from http.client import HTTPConnection, BadStatusLine, HTTPException
 
 try:
     from httplib import HTTPSConnection
@@ -1247,7 +1247,9 @@ class Speedtest(object):
         if exclude is None:
             exclude = []
 
-        self.servers.clear()
+        self.servers = {}
+        self.closest = []
+        self._best = {}
 
         for server_list in (servers, exclude):
             for i, s in enumerate(server_list):
@@ -1280,27 +1282,18 @@ class Speedtest(object):
                 )
                 uh, e = catch_request(request, opener=self._opener)
                 if e:
-                    errors.append('%s' % e)
-                    raise ServersRetrievalError()
+                    raise ServersRetrievalError(e)
 
-                stream = get_response_stream(uh)
-
-                serversxml_list = []
-                while 1:
-                    try:
-                        serversxml_list.append(stream.read(1024))
-                    except (OSError, EOFError):
-                        raise ServersRetrievalError(get_exception())
-                    if len(serversxml_list[-1]) == 0:
-                        break
-
-                stream.close()
-                uh.close()
-
-                if int(uh.code) != 200:
-                    raise ServersRetrievalError()
-
-                serversxml = ''.encode().join(serversxml_list)
+                stream = None
+                try:
+                    if int(uh.code) != 200:
+                        raise ServersRetrievalError('HTTP %s' % uh.code)
+                    stream = get_response_stream(uh)
+                    serversxml = stream.read()
+                finally:
+                    if stream is not None and stream is not uh:
+                        stream.close()
+                    uh.close()
 
                 printer('Servers XML:\n%s' % serversxml, debug=True)
 
@@ -1355,8 +1348,12 @@ class Speedtest(object):
 
                 break
 
-            except ServersRetrievalError:
-                continue
+            except (ServersRetrievalError, SpeedtestServersError, IOError,
+                    OSError, EOFError, HTTPException):
+                errors.append('%s: %s' % (request.get_full_url(),
+                                          get_exception()))
+        else:
+            raise ServersRetrievalError('; '.join(errors))
 
         if (servers or exclude) and not self.servers:
             raise NoMatchedServers()
@@ -1425,6 +1422,7 @@ class Speedtest(object):
         if not self.servers:
             self.get_servers()
 
+        self.closest = []
         for d in sorted(self.servers.keys()):
             for s in self.servers[d]:
                 self.closest.append(s)
@@ -1452,58 +1450,53 @@ class Speedtest(object):
         else:
             source_address_tuple = None
 
-        user_agent = build_user_agent()
-
-        results = {}
+        headers = {'User-Agent': build_user_agent()}
+        best = None
+        best_rank = None
+        self._best = {}
         for server in servers:
-            cum = []
+            samples = []
             url = os.path.dirname(server['url'])
             stamp = int(timeit.time.time() * 1000)
             latency_url = '%s/latency.txt?x=%s' % (url, stamp)
-            for i in range(0, 3):
-                this_latency_url = '%s.%s' % (latency_url, i)
-                printer('%s %s' % ('GET', this_latency_url),
-                        debug=True)
-                urlparts = urlparse(latency_url)
+            parts = urlparse(latency_url)
+            connection = SpeedtestHTTPConnection
+            if parts[0] == 'https':
+                connection = SpeedtestHTTPSConnection
+            for i in range(3):
+                path = '%s?%s.%s' % (parts[2], parts[4], i)
+                printer('GET %s.%s' % (latency_url, i), debug=True)
                 try:
-                    if urlparts[0] == 'https':
-                        h = SpeedtestHTTPSConnection(
-                            urlparts[1],
-                            source_address=source_address_tuple
-                        )
-                    else:
-                        h = SpeedtestHTTPConnection(
-                            urlparts[1],
-                            source_address=source_address_tuple
-                        )
-                    headers = {'User-Agent': user_agent}
-                    path = '%s?%s' % (urlparts[2], urlparts[4])
-                    start = timeit.default_timer()
-                    h.request("GET", path, headers=headers)
-                    r = h.getresponse()
-                    total = (timeit.default_timer() - start)
-                except HTTP_ERRORS:
-                    e = get_exception()
-                    printer('ERROR: %r' % e, debug=True)
-                    cum.append(3600)
+                    h = connection(parts[1], timeout=self._timeout,
+                                   source_address=source_address_tuple)
+                    try:
+                        start = timeit.default_timer()
+                        h.request('GET', path, headers=headers)
+                        r = h.getresponse()
+                        elapsed = timeit.default_timer() - start
+                        body = r.read(9)
+                    finally:
+                        h.close()
+                except HTTP_ERRORS + (HTTPException,):
+                    printer('ERROR: %r' % get_exception(), debug=True)
                     continue
+                if r.status == 200 and body == 'test=test'.encode():
+                    samples.append(elapsed)
 
-                text = r.read(9)
-                if int(r.status) == 200 and text == 'test=test'.encode():
-                    cum.append(total)
-                else:
-                    cum.append(3600)
-                h.close()
+            if not samples:
+                continue
+            # Preserve the historical half-HTTP-time estimate in milliseconds.
+            avg = round(sum(samples) * 500.0 / len(samples), 3)
+            # Prefer reliable servers before comparing their latency.
+            rank = (-len(samples), avg)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best = server
 
-            avg = round((sum(cum) / 6) * 1000.0, 3)
-            results[avg] = server
-
-        try:
-            fastest = sorted(results.keys())[0]
-        except IndexError:
+        if best is None:
             raise SpeedtestBestServerFailure('Unable to connect to servers to '
                                              'test latency.')
-        best = results[fastest]
+        fastest = best_rank[1]
         best['latency'] = fastest
 
         self.results.ping = fastest
@@ -1918,6 +1911,8 @@ def shell():
         try:
             speedtest.get_servers(servers=args.server, exclude=args.exclude)
         except NoMatchedServers:
+            if not args.server:
+                raise SpeedtestCLIError('No servers remain after exclusions')
             raise SpeedtestCLIError(
                 'No matched servers: %s' %
                 ', '.join('%s' % s for s in args.server)
@@ -1926,10 +1921,7 @@ def shell():
             printer('Cannot retrieve speedtest server list', error=True)
             raise SpeedtestCLIError(get_exception())
         except InvalidServerIDType:
-            raise SpeedtestCLIError(
-                '%s is an invalid server type, must '
-                'be an int' % ', '.join('%s' % s for s in args.server)
-            )
+            raise SpeedtestCLIError(get_exception())
 
         if args.server and len(args.server) == 1:
             printer('Retrieving information for the selected server...', quiet)
