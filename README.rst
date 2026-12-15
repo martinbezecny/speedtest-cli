@@ -9,8 +9,23 @@ See the `changelog <CHANGELOG.md>`_ for changes in 2.2.0.
 Installation
 ------------
 
-With Git and ``uv`` installed, run this once to install the fork for your
-user account::
+You need Git and ``uv``, a tool that installs Python applications in
+isolated environments. If ``uv --version`` already works, skip to the
+speedtest installation below.
+
+On Linux or macOS, install ``uv`` with Astral's installer::
+
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+
+On Windows, run this command in PowerShell::
+
+    winget install --id=astral-sh.uv -e
+
+Open a new terminal and run ``uv --version`` to verify the installation.
+For other options, see the
+`official uv installation guide <https://docs.astral.sh/uv/getting-started/installation/>`_.
+
+Install speedtest from the fork's ``master`` branch for your user account::
 
     uv tool install git+https://github.com/martinbezecny/speedtest-cli.git
 
