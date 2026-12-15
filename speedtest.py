@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 # Copyright 2012 Matt Martz
 # All Rights Reserved.
+# Modified for the martinbezecny fork. See CHANGELOG.md.
 #
 #    Licensed under the Apache License, Version 2.0 (the "License"); you may
 #    not use this file except in compliance with the License. You may obtain
@@ -36,7 +37,7 @@ except ImportError:
     gzip = None
     GZIP_BASE = object
 
-__version__ = '2.1.4b1'
+__version__ = '2.2.0'
 
 
 class FakeShutdownEvent(object):
@@ -56,9 +57,7 @@ class FakeShutdownEvent(object):
 DEBUG = False
 _GLOBAL_DEFAULT_TIMEOUT = object()
 PY25PLUS = sys.version_info[:2] >= (2, 5)
-PY26PLUS = sys.version_info[:2] >= (2, 6)
 PY32PLUS = sys.version_info[:2] >= (3, 2)
-PY310PLUS = sys.version_info[:2] >= (3, 10)
 
 # Begin import game to handle Python 2 and Python 3
 try:
@@ -77,7 +76,6 @@ try:
         pass
 except ImportError:
     from xml.dom import minidom as DOM
-    from xml.parsers.expat import ExpatError
     ET = None
 
 try:
@@ -92,9 +90,9 @@ except ImportError:
                                 HTTPErrorProcessor, OpenerDirector)
 
 try:
-    from httplib import HTTPConnection, BadStatusLine
+    from httplib import HTTPConnection, BadStatusLine, HTTPException
 except ImportError:
-    from http.client import HTTPConnection, BadStatusLine
+    from http.client import HTTPConnection, BadStatusLine, HTTPException
 
 try:
     from httplib import HTTPSConnection
@@ -166,7 +164,7 @@ except ImportError:
         ASCII stdout
         """
         def __init__(self, f, **kwargs):
-            buf = FileIO(f.fileno(), 'w')
+            buf = FileIO(f.fileno(), 'w', closefd=False)
             super(_Py3Utf8Output, self).__init__(
                 buf,
                 encoding='utf8',
@@ -290,11 +288,6 @@ if PY32PLUS:
 elif PY25PLUS:
     etree_iter = ET_Element.getiterator
 
-if PY26PLUS:
-    thread_is_alive = threading.Thread.is_alive
-else:
-    thread_is_alive = threading.Thread.isAlive
-
 
 def event_is_set(event):
     try:
@@ -313,6 +306,10 @@ class SpeedtestCLIError(SpeedtestException):
 
 class SpeedtestHTTPError(SpeedtestException):
     """Base HTTP exception for this module"""
+
+
+class SpeedtestTransferError(SpeedtestException):
+    """A requested transfer produced no measurable data."""
 
 
 class SpeedtestConfigError(SpeedtestException):
@@ -782,8 +779,6 @@ def print_dots(shutdown_event):
             return
 
         sys.stdout.write('.')
-        if current + 1 == total and end is True:
-            sys.stdout.write('\n')
         sys.stdout.flush()
     return inner
 
@@ -792,14 +787,32 @@ def do_nothing(*args, **kwargs):
     pass
 
 
-class HTTPDownloader(threading.Thread):
+class _TransferThread(threading.Thread):
+    """Report completion even when a transfer raises an unexpected error."""
+
+    completed = None
+    error = None
+
+    def run(self):
+        if self.completed is None:
+            self._transfer()
+            return
+        try:
+            self._transfer()
+        except:  # noqa: E722
+            # Include SystemExit even on Python 2.4, before BaseException.
+            self.error = get_exception()
+        self.completed.put(self)
+
+
+class HTTPDownloader(_TransferThread):
     """Thread class for retrieving a URL"""
 
     def __init__(self, i, request, start, timeout, opener=None,
                  shutdown_event=None):
         threading.Thread.__init__(self)
         self.request = request
-        self.result = [0]
+        self.result = 0
         self.starttime = start
         self.timeout = timeout
         self.i = i
@@ -813,20 +826,23 @@ class HTTPDownloader(threading.Thread):
         else:
             self._shutdown_event = FakeShutdownEvent()
 
-    def run(self):
+    def _transfer(self):
+        if (event_is_set(self._shutdown_event) or
+                timeit.default_timer() - self.starttime > self.timeout):
+            return
         try:
-            if (timeit.default_timer() - self.starttime) <= self.timeout:
-                f = self._opener(self.request)
+            f = self._opener(self.request)
+            try:
+                deadline = self.starttime + self.timeout
                 while (not event_is_set(self._shutdown_event) and
-                        (timeit.default_timer() - self.starttime) <=
-                        self.timeout):
-                    self.result.append(len(f.read(10240)))
-                    if self.result[-1] == 0:
+                       timeit.default_timer() <= deadline):
+                    chunk = f.read(10240)
+                    if not chunk:
                         break
+                    self.result += len(chunk)
+            finally:
                 f.close()
-        except IOError:
-            pass
-        except HTTP_ERRORS:
+        except HTTP_ERRORS + (IOError, HTTPException):
             pass
 
 
@@ -847,17 +863,15 @@ class HTTPUploaderData(object):
 
         self._data = None
 
-        self.total = [0]
+        self.total = 0
 
     def pre_allocate(self):
         chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'
-        multiplier = int(round(int(self.length) / 36.0))
+        multiplier = (self.length + len(chars) - 1) // len(chars)
         IO = BytesIO or StringIO
         try:
             self._data = IO(
-                ('content1=%s' %
-                 (chars * multiplier)[0:int(self.length) - 9]
-                 ).encode()
+                ('content1=' + chars * multiplier)[:self.length].encode()
             )
         except MemoryError:
             raise SpeedtestCLIError(
@@ -875,7 +889,7 @@ class HTTPUploaderData(object):
         if ((timeit.default_timer() - self.start) <= self.timeout and
                 not event_is_set(self._shutdown_event)):
             chunk = self.data.read(n)
-            self.total.append(len(chunk))
+            self.total += len(chunk)
             return chunk
         else:
             raise SpeedtestUploadTimeout()
@@ -884,7 +898,7 @@ class HTTPUploaderData(object):
         return self.length
 
 
-class HTTPUploader(threading.Thread):
+class HTTPUploader(_TransferThread):
     """Thread class for putting a URL"""
 
     def __init__(self, i, request, start, size, timeout, opener=None,
@@ -907,7 +921,7 @@ class HTTPUploader(threading.Thread):
         else:
             self._shutdown_event = FakeShutdownEvent()
 
-    def run(self):
+    def _transfer(self):
         request = self.request
         try:
             if ((timeit.default_timer() - self.starttime) <= self.timeout and
@@ -921,14 +935,20 @@ class HTTPUploader(threading.Thread):
                     request = build_request(self.request.get_full_url(),
                                             data=request.data.read(self.size))
                     f = self._opener(request)
-                f.read(11)
-                f.close()
-                self.result = sum(self.request.data.total)
-            else:
-                self.result = 0
-        except (IOError, SpeedtestUploadTimeout):
-            self.result = sum(self.request.data.total)
-        except HTTP_ERRORS:
+                try:
+                    reply = f.read(64).strip()
+                finally:
+                    f.close()
+                # A local read can precede a failed send. Count completed
+                # requests only and respect a smaller server acknowledgement.
+                sent = self.request.data.total
+                if reply.startswith('size='.encode()):
+                    size = reply[5:]
+                    if not size.isdigit():
+                        return
+                    sent = min(sent, int(size))
+                self.result = sent
+        except HTTP_ERRORS + (IOError, HTTPException, SpeedtestUploadTimeout):
             self.result = 0
 
 
@@ -957,7 +977,12 @@ class SpeedtestResults(object):
         self.client = client or {}
 
         self._share = None
-        self.timestamp = '%sZ' % datetime.datetime.utcnow().isoformat()
+        if hasattr(datetime, 'timezone'):
+            now = datetime.datetime.now(datetime.timezone.utc)
+            now = now.replace(tzinfo=None)
+        else:
+            now = datetime.datetime.utcnow()
+        self.timestamp = '%sZ' % now.isoformat()
         self.bytes_received = 0
         self.bytes_sent = 0
 
@@ -1134,54 +1159,54 @@ class Speedtest(object):
         uh, e = catch_request(request, opener=self._opener)
         if e:
             raise ConfigRetrievalError(e)
-        configxml_list = []
-
-        stream = get_response_stream(uh)
-
-        while 1:
-            try:
-                configxml_list.append(stream.read(1024))
-            except (OSError, EOFError):
-                raise ConfigRetrievalError(get_exception())
-            if len(configxml_list[-1]) == 0:
-                break
-        stream.close()
-        uh.close()
-
-        if int(uh.code) != 200:
-            return None
-
-        configxml = ''.encode().join(configxml_list)
+        stream = None
+        try:
+            if int(uh.code) != 200:
+                raise ConfigRetrievalError('HTTP %s' % uh.code)
+            stream = get_response_stream(uh)
+            configxml = stream.read()
+        except (IOError, OSError, EOFError, HTTPException):
+            raise ConfigRetrievalError(get_exception())
+        finally:
+            if stream is not None and stream is not uh:
+                stream.close()
+            uh.close()
 
         printer('Config XML:\n%s' % configxml, debug=True)
-
         try:
-            try:
-                root = ET.fromstring(configxml)
-            except ET.ParseError:
-                e = get_exception()
-                raise SpeedtestConfigError(
-                    'Malformed speedtest.net configuration: %s' % e
-                )
-            server_config = root.find('server-config').attrib
-            download = root.find('download').attrib
-            upload = root.find('upload').attrib
-            # times = root.find('times').attrib
-            client = root.find('client').attrib
+            return self._parse_config(configxml)
+        except (SyntaxError, xml.parsers.expat.ExpatError, LookupError,
+                TypeError, ValueError, OverflowError):
+            raise SpeedtestConfigError(
+                'Malformed speedtest.net configuration: %s' % get_exception()
+            )
 
-        except AttributeError:
-            try:
-                root = DOM.parseString(configxml)
-            except ExpatError:
-                e = get_exception()
-                raise SpeedtestConfigError(
-                    'Malformed speedtest.net configuration: %s' % e
-                )
-            server_config = get_attributes_by_tag_name(root, 'server-config')
-            download = get_attributes_by_tag_name(root, 'download')
-            upload = get_attributes_by_tag_name(root, 'upload')
-            # times = get_attributes_by_tag_name(root, 'times')
-            client = get_attributes_by_tag_name(root, 'client')
+    def _parse_config(self, configxml):
+        """Validate all settings before replacing the current configuration."""
+        if ET is not None:
+            root = ET.fromstring(configxml)
+
+            def attributes(tag):
+                node = root.find(tag)
+                if node is None:
+                    raise SpeedtestConfigError(
+                        'Missing configuration section: %s' % tag)
+                return node.attrib
+        else:
+            root = DOM.parseString(configxml)
+
+            def attributes(tag):
+                return get_attributes_by_tag_name(root, tag)
+
+        server_config = attributes('server-config')
+        download = attributes('download')
+        upload = attributes('upload')
+        client = attributes('client')
+        lat, lon = float(client['lat']), float(client['lon'])
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise SpeedtestConfigError('Invalid client coordinates')
+        if not client.get('ip') or not client.get('isp'):
+            raise SpeedtestConfigError('Missing client IP or ISP')
 
         ignore_servers = [
             int(i) for i in server_config['ignoreids'].split(',') if i
@@ -1190,6 +1215,8 @@ class Speedtest(object):
         ratio = int(upload['ratio'])
         upload_max = int(upload['maxchunkcount'])
         up_sizes = [32768, 65536, 131072, 262144, 524288, 1048576, 7340032]
+        if not 1 <= ratio <= len(up_sizes):
+            raise SpeedtestConfigError('Invalid upload ratio')
         sizes = {
             'upload': up_sizes[ratio - 1:],
             'download': [350, 500, 750, 1000, 1500, 2000, 2500,
@@ -1198,7 +1225,7 @@ class Speedtest(object):
 
         size_count = len(sizes['upload'])
 
-        upload_count = int(math.ceil(upload_max / size_count))
+        upload_count = (upload_max + size_count - 1) // size_count
 
         counts = {
             'upload': upload_count,
@@ -1215,6 +1242,11 @@ class Speedtest(object):
             'download': int(download['testlength'])
         }
 
+        for setting in (length, counts, threads):
+            if min(setting.values()) <= 0:
+                raise SpeedtestConfigError('Test settings must be positive')
+
+        self.lat_lon = (lat, lon)
         self.config.update({
             'client': client,
             'ignore_servers': ignore_servers,
@@ -1225,29 +1257,55 @@ class Speedtest(object):
             'upload_max': upload_count * size_count
         })
 
-        try:
-            self.lat_lon = (float(client['lat']), float(client['lon']))
-        except ValueError:
-            raise SpeedtestConfigError(
-                'Unknown location: lat=%r lon=%r' %
-                (client.get('lat'), client.get('lon'))
-            )
-
         printer('Config:\n%r' % self.config, debug=True)
 
         return self.config
 
+    def _read_directory(self, url, use_json):
+        """Read a nearby-server directory or a legacy XML fallback."""
+        headers = {}
+        if gzip:
+            headers['Accept-Encoding'] = 'gzip'
+        request = build_request(url, headers=headers, secure=self._secure)
+        response, error = catch_request(request, opener=self._opener)
+        if error:
+            raise ServersRetrievalError(error)
+
+        stream = None
+        try:
+            if int(response.code) != 200:
+                raise ServersRetrievalError('HTTP %s' % response.code)
+            stream = get_response_stream(response)
+            body = stream.read()
+        finally:
+            if stream is not None and stream is not response:
+                stream.close()
+            response.close()
+
+        if use_json:
+            rows = json.loads(body.decode('utf-8'))
+            if not isinstance(rows, list):
+                raise ServersRetrievalError('Expected a list of servers')
+            return rows
+
+        if ET is not None:
+            root = ET.fromstring(body)
+            return [node.attrib for node in etree_iter(root, 'server')]
+        root = DOM.parseString(body)
+        return [dict(node.attributes.items())
+                for node in root.getElementsByTagName('server')]
+
     def get_servers(self, servers=None, exclude=None):
-        """Retrieve a the list of speedtest.net servers, optionally filtered
-        to servers matching those specified in the ``servers`` argument
-        """
+        """Find nearby servers, optionally filtered by server ID."""
         if servers is None:
             servers = []
 
         if exclude is None:
             exclude = []
 
-        self.servers.clear()
+        self.servers = {}
+        self.closest = []
+        self._best = {}
 
         for server_list in (servers, exclude):
             for i, s in enumerate(server_list):
@@ -1258,108 +1316,73 @@ class Speedtest(object):
                         '%s is an invalid server type, must be int' % s
                     )
 
-        urls = [
-            '://www.speedtest.net/speedtest-servers-static.php',
-            'http://c.speedtest.net/speedtest-servers-static.php',
-            '://www.speedtest.net/speedtest-servers.php',
-            'http://c.speedtest.net/speedtest-servers.php',
-        ]
-
-        headers = {}
-        if gzip:
-            headers['Accept-Encoding'] = 'gzip'
+        directories = []
+        if json is not None and HTTPSConnection is not None:
+            directories.append((
+                'https://www.speedtest.net/api/js/servers?engine=js&limit=50',
+                True
+            ))
+        for path in ('c.speedtest.net/speedtest-servers.php',
+                     'www.speedtest.net/speedtest-servers.php',
+                     'c.speedtest.net/speedtest-servers-static.php',
+                     'www.speedtest.net/speedtest-servers-static.php'):
+            directories.append(('://%s?threads=%s' % (
+                path, self.config['threads']['download']), False))
 
         errors = []
-        for url in urls:
+        found_directory = False
+        for url, use_json in directories:
             try:
-                request = build_request(
-                    '%s?threads=%s' % (url,
-                                       self.config['threads']['download']),
-                    headers=headers,
-                    secure=self._secure
-                )
-                uh, e = catch_request(request, opener=self._opener)
-                if e:
-                    errors.append('%s' % e)
-                    raise ServersRetrievalError()
-
-                stream = get_response_stream(uh)
-
-                serversxml_list = []
-                while 1:
-                    try:
-                        serversxml_list.append(stream.read(1024))
-                    except (OSError, EOFError):
-                        raise ServersRetrievalError(get_exception())
-                    if len(serversxml_list[-1]) == 0:
-                        break
-
-                stream.close()
-                uh.close()
-
-                if int(uh.code) != 200:
-                    raise ServersRetrievalError()
-
-                serversxml = ''.encode().join(serversxml_list)
-
-                printer('Servers XML:\n%s' % serversxml, debug=True)
-
-                try:
-                    try:
-                        try:
-                            root = ET.fromstring(serversxml)
-                        except ET.ParseError:
-                            e = get_exception()
-                            raise SpeedtestServersError(
-                                'Malformed speedtest.net server list: %s' % e
-                            )
-                        elements = etree_iter(root, 'server')
-                    except AttributeError:
-                        try:
-                            root = DOM.parseString(serversxml)
-                        except ExpatError:
-                            e = get_exception()
-                            raise SpeedtestServersError(
-                                'Malformed speedtest.net server list: %s' % e
-                            )
-                        elements = root.getElementsByTagName('server')
-                except (SyntaxError, xml.parsers.expat.ExpatError):
-                    raise ServersRetrievalError()
-
-                for server in elements:
-                    try:
-                        attrib = server.attrib
-                    except AttributeError:
-                        attrib = dict(list(server.attributes.items()))
-
-                    if servers and int(attrib.get('id')) not in servers:
-                        continue
-
-                    if (int(attrib.get('id')) in self.config['ignore_servers']
-                            or int(attrib.get('id')) in exclude):
-                        continue
-
-                    try:
-                        d = distance(self.lat_lon,
-                                     (float(attrib.get('lat')),
-                                      float(attrib.get('lon'))))
-                    except Exception:
-                        continue
-
-                    attrib['d'] = d
-
-                    try:
-                        self.servers[d].append(attrib)
-                    except KeyError:
-                        self.servers[d] = [attrib]
-
-                break
-
-            except ServersRetrievalError:
+                rows = self._read_directory(url, use_json)
+            except (ServersRetrievalError, IOError, OSError, EOFError,
+                    HTTPException, ValueError, SyntaxError,
+                    xml.parsers.expat.ExpatError):
+                errors.append('%s: %s' % (url, get_exception()))
                 continue
 
-        if (servers or exclude) and not self.servers:
-            raise NoMatchedServers()
+            candidates = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    server_id = int(row['id'])
+                    lat, lon = float(row['lat']), float(row['lon'])
+                    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                        continue
+                    parts = urlparse(row['url'])
+                    if parts[0] not in ('http', 'https') or not parts[1]:
+                        continue
+                    d = distance(self.lat_lon, (lat, lon))
+                except (KeyError, ValueError, TypeError, AttributeError,
+                        OverflowError):
+                    continue
+                found_directory = True
+                if ((servers and server_id not in servers) or
+                        server_id in self.config['ignore_servers'] or
+                        server_id in exclude):
+                    continue
+                row.setdefault('name', parts[1])
+                row.setdefault('country', 'Unknown')
+                row.setdefault('sponsor', parts[1])
+                row['d'] = d
+                candidates.setdefault(d, []).append(row)
+
+            if not candidates:
+                errors.append('%s: no usable servers' % url)
+                continue
+
+            # A cached directory can belong to another region. Check other
+            # sources if even the nearest server is far away, retaining the
+            # closest valid list for users in sparsely served locations.
+            if not self.servers or min(candidates) < min(self.servers):
+                self.servers = candidates
+            if servers or min(candidates) <= 100:
+                break
+
+        if not self.servers:
+            if found_directory and (servers or exclude):
+                raise NoMatchedServers()
+            raise ServersRetrievalError('; '.join(errors))
 
         return self.servers
 
@@ -1425,6 +1448,7 @@ class Speedtest(object):
         if not self.servers:
             self.get_servers()
 
+        self.closest = []
         for d in sorted(self.servers.keys()):
             for s in self.servers[d]:
                 self.closest.append(s)
@@ -1452,58 +1476,53 @@ class Speedtest(object):
         else:
             source_address_tuple = None
 
-        user_agent = build_user_agent()
-
-        results = {}
+        headers = {'User-Agent': build_user_agent()}
+        best = None
+        best_rank = None
+        self._best = {}
         for server in servers:
-            cum = []
+            samples = []
             url = os.path.dirname(server['url'])
             stamp = int(timeit.time.time() * 1000)
             latency_url = '%s/latency.txt?x=%s' % (url, stamp)
-            for i in range(0, 3):
-                this_latency_url = '%s.%s' % (latency_url, i)
-                printer('%s %s' % ('GET', this_latency_url),
-                        debug=True)
-                urlparts = urlparse(latency_url)
+            parts = urlparse(latency_url)
+            connection = SpeedtestHTTPConnection
+            if parts[0] == 'https':
+                connection = SpeedtestHTTPSConnection
+            for i in range(3):
+                path = '%s?%s.%s' % (parts[2], parts[4], i)
+                printer('GET %s.%s' % (latency_url, i), debug=True)
                 try:
-                    if urlparts[0] == 'https':
-                        h = SpeedtestHTTPSConnection(
-                            urlparts[1],
-                            source_address=source_address_tuple
-                        )
-                    else:
-                        h = SpeedtestHTTPConnection(
-                            urlparts[1],
-                            source_address=source_address_tuple
-                        )
-                    headers = {'User-Agent': user_agent}
-                    path = '%s?%s' % (urlparts[2], urlparts[4])
-                    start = timeit.default_timer()
-                    h.request("GET", path, headers=headers)
-                    r = h.getresponse()
-                    total = (timeit.default_timer() - start)
-                except HTTP_ERRORS:
-                    e = get_exception()
-                    printer('ERROR: %r' % e, debug=True)
-                    cum.append(3600)
+                    h = connection(parts[1], timeout=self._timeout,
+                                   source_address=source_address_tuple)
+                    try:
+                        start = timeit.default_timer()
+                        h.request('GET', path, headers=headers)
+                        r = h.getresponse()
+                        elapsed = timeit.default_timer() - start
+                        body = r.read(9)
+                    finally:
+                        h.close()
+                except HTTP_ERRORS + (HTTPException,):
+                    printer('ERROR: %r' % get_exception(), debug=True)
                     continue
+                if r.status == 200 and body == 'test=test'.encode():
+                    samples.append(elapsed)
 
-                text = r.read(9)
-                if int(r.status) == 200 and text == 'test=test'.encode():
-                    cum.append(total)
-                else:
-                    cum.append(3600)
-                h.close()
+            if not samples:
+                continue
+            # Preserve the historical half-HTTP-time estimate in milliseconds.
+            avg = round(sum(samples) * 500.0 / len(samples), 3)
+            # Prefer reliable servers before comparing their latency.
+            rank = (-len(samples), avg)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best = server
 
-            avg = round((sum(cum) / 6) * 1000.0, 3)
-            results[avg] = server
-
-        try:
-            fastest = sorted(results.keys())[0]
-        except IndexError:
+        if best is None:
             raise SpeedtestBestServerFailure('Unable to connect to servers to '
                                              'test latency.')
-        best = results[fastest]
+        fastest = best_rank[1]
         best['latency'] = fastest
 
         self.results.ping = fastest
@@ -1512,6 +1531,44 @@ class Speedtest(object):
         self._best.update(best)
         printer('Best Server:\n%r' % best, debug=True)
         return best
+
+    def _run_transfers(self, requests, make_worker, limit, length, callback):
+        """Schedule bounded transfers and collect only workers that started."""
+        if limit < 1:
+            raise SpeedtestException('Thread count must be positive')
+        completed = Queue()
+        active = set()
+        count = len(requests)
+        total = 0
+        index = 0
+        start = timeit.default_timer()
+        try:
+            while True:
+                while (index < count and len(active) < limit and
+                       not event_is_set(self._shutdown_event) and
+                       timeit.default_timer() - start < length):
+                    worker = make_worker(index, requests[index], start)
+                    worker.completed = completed
+                    worker.start()
+                    active.add(worker)
+                    callback(index, count, start=True)
+                    index += 1
+                if not active:
+                    break
+                worker = completed.get()
+                worker.join()
+                active.remove(worker)
+                if worker.error is not None:
+                    raise worker.error
+                total += worker.result
+                callback(worker.i, count, end=True)
+        finally:
+            for worker in active:
+                worker.join()
+        elapsed = timeit.default_timer() - start
+        if elapsed <= 0:
+            return total, 0.0
+        return total, total * 8.0 / elapsed
 
     def download(self, callback=do_nothing, threads=None):
         """Test download speed against speedtest.net
@@ -1526,64 +1583,26 @@ class Speedtest(object):
                 urls.append('%s/random%sx%s.jpg' %
                             (os.path.dirname(self.best['url']), size, size))
 
-        request_count = len(urls)
         requests = []
         for i, url in enumerate(urls):
             requests.append(
                 build_request(url, bump=i, secure=self._secure)
             )
 
-        max_threads = threads or self.config['threads']['download']
-        in_flight = {'threads': 0}
+        length = self.config['length']['download']
 
-        def producer(q, requests, request_count):
-            for i, request in enumerate(requests):
-                thread = HTTPDownloader(
-                    i,
-                    request,
-                    start,
-                    self.config['length']['download'],
-                    opener=self._opener,
-                    shutdown_event=self._shutdown_event
-                )
-                while in_flight['threads'] >= max_threads:
-                    timeit.time.sleep(0.001)
-                thread.start()
-                q.put(thread, True)
-                in_flight['threads'] += 1
-                callback(i, request_count, start=True)
+        def make_worker(i, request, start):
+            return HTTPDownloader(i, request, start, length,
+                                  opener=self._opener,
+                                  shutdown_event=self._shutdown_event)
 
-        finished = []
-
-        def consumer(q, request_count):
-            _is_alive = thread_is_alive
-            while len(finished) < request_count:
-                thread = q.get(True)
-                while _is_alive(thread):
-                    thread.join(timeout=0.001)
-                in_flight['threads'] -= 1
-                finished.append(sum(thread.result))
-                callback(thread.i, request_count, end=True)
-
-        q = Queue(max_threads)
-        prod_thread = threading.Thread(target=producer,
-                                       args=(q, requests, request_count))
-        cons_thread = threading.Thread(target=consumer,
-                                       args=(q, request_count))
-        start = timeit.default_timer()
-        prod_thread.start()
-        cons_thread.start()
-        _is_alive = thread_is_alive
-        while _is_alive(prod_thread):
-            prod_thread.join(timeout=0.001)
-        while _is_alive(cons_thread):
-            cons_thread.join(timeout=0.001)
-
-        stop = timeit.default_timer()
-        self.results.bytes_received = sum(finished)
-        self.results.download = (
-            (self.results.bytes_received / (stop - start)) * 8.0
+        limit = threads or self.config['threads']['download']
+        self.results.bytes_received, self.results.download = (
+            self._run_transfers(requests, make_worker, limit, length, callback)
         )
+        if (length > 0 and not self.results.bytes_received and
+                not event_is_set(self._shutdown_event)):
+            raise SpeedtestTransferError('Download failed: no data received')
         if self.results.download > 100000:
             self.config['threads']['upload'] = 8
         return self.results.download
@@ -1601,11 +1620,10 @@ class Speedtest(object):
             for _ in range(0, self.config['counts']['upload']):
                 sizes.append(size)
 
-        # request_count = len(sizes)
-        request_count = self.config['upload_max']
-
         requests = []
-        for i, size in enumerate(sizes):
+        for size in sizes[:self.config['upload_max']]:
+            if event_is_set(self._shutdown_event):
+                break
             # We set ``0`` for ``start`` and handle setting the actual
             # ``start`` in ``HTTPUploader`` to get better measurements
             data = HTTPUploaderData(
@@ -1626,58 +1644,21 @@ class Speedtest(object):
                 )
             )
 
-        max_threads = threads or self.config['threads']['upload']
-        in_flight = {'threads': 0}
+        length = self.config['length']['upload']
 
-        def producer(q, requests, request_count):
-            for i, request in enumerate(requests[:request_count]):
-                thread = HTTPUploader(
-                    i,
-                    request[0],
-                    start,
-                    request[1],
-                    self.config['length']['upload'],
-                    opener=self._opener,
-                    shutdown_event=self._shutdown_event
-                )
-                while in_flight['threads'] >= max_threads:
-                    timeit.time.sleep(0.001)
-                thread.start()
-                q.put(thread, True)
-                in_flight['threads'] += 1
-                callback(i, request_count, start=True)
+        def make_worker(i, item, start):
+            request, size = item
+            return HTTPUploader(i, request, start, size, length,
+                                opener=self._opener,
+                                shutdown_event=self._shutdown_event)
 
-        finished = []
-
-        def consumer(q, request_count):
-            _is_alive = thread_is_alive
-            while len(finished) < request_count:
-                thread = q.get(True)
-                while _is_alive(thread):
-                    thread.join(timeout=0.001)
-                in_flight['threads'] -= 1
-                finished.append(thread.result)
-                callback(thread.i, request_count, end=True)
-
-        q = Queue(threads or self.config['threads']['upload'])
-        prod_thread = threading.Thread(target=producer,
-                                       args=(q, requests, request_count))
-        cons_thread = threading.Thread(target=consumer,
-                                       args=(q, request_count))
-        start = timeit.default_timer()
-        prod_thread.start()
-        cons_thread.start()
-        _is_alive = thread_is_alive
-        while _is_alive(prod_thread):
-            prod_thread.join(timeout=0.1)
-        while _is_alive(cons_thread):
-            cons_thread.join(timeout=0.1)
-
-        stop = timeit.default_timer()
-        self.results.bytes_sent = sum(finished)
-        self.results.upload = (
-            (self.results.bytes_sent / (stop - start)) * 8.0
+        limit = threads or self.config['threads']['upload']
+        self.results.bytes_sent, self.results.upload = (
+            self._run_transfers(requests, make_worker, limit, length, callback)
         )
+        if (length > 0 and not self.results.bytes_sent and
+                not event_is_set(self._shutdown_event)):
+            raise SpeedtestTransferError('Upload failed: no data confirmed')
         return self.results.upload
 
 
@@ -1714,7 +1695,7 @@ def parse_args():
         'speedtest.net.\n'
         '------------------------------------------------------------'
         '--------------\n'
-        'https://github.com/sivel/speedtest-cli')
+        'https://github.com/martinbezecny/speedtest-cli')
 
     parser = ArgParser(description=description)
     # Give optparse.OptionParser an `add_argument` method for
@@ -1885,7 +1866,8 @@ def shell():
         speedtest = Speedtest(
             source_address=args.source,
             timeout=args.timeout,
-            secure=args.secure
+            secure=args.secure,
+            shutdown_event=shutdown_event
         )
     except (ConfigRetrievalError,) + HTTP_ERRORS:
         printer('Cannot retrieve speedtest configuration', error=True)
@@ -1918,6 +1900,8 @@ def shell():
         try:
             speedtest.get_servers(servers=args.server, exclude=args.exclude)
         except NoMatchedServers:
+            if not args.server:
+                raise SpeedtestCLIError('No servers remain after exclusions')
             raise SpeedtestCLIError(
                 'No matched servers: %s' %
                 ', '.join('%s' % s for s in args.server)
@@ -1926,10 +1910,7 @@ def shell():
             printer('Cannot retrieve speedtest server list', error=True)
             raise SpeedtestCLIError(get_exception())
         except InvalidServerIDType:
-            raise SpeedtestCLIError(
-                '%s is an invalid server type, must '
-                'be an int' % ', '.join('%s' % s for s in args.server)
-            )
+            raise SpeedtestCLIError(get_exception())
 
         if args.server and len(args.server) == 1:
             printer('Retrieving information for the selected server...', quiet)
@@ -1951,6 +1932,8 @@ def shell():
             callback=callback,
             threads=(None, 1)[args.single]
         )
+        if not quiet and not debug:
+            printer('')
         printer('Download: %0.2f M%s/s' %
                 ((results.download / 1000.0 / 1000.0) / args.units[1],
                  args.units[0]),
@@ -1966,6 +1949,8 @@ def shell():
             pre_allocate=args.pre_allocate,
             threads=(None, 1)[args.single]
         )
+        if not quiet and not debug:
+            printer('')
         printer('Upload: %0.2f M%s/s' %
                 ((results.upload / 1000.0 / 1000.0) / args.units[1],
                  args.units[0]),
@@ -1999,14 +1984,9 @@ def main():
         shell()
     except KeyboardInterrupt:
         printer('\nCancelling...', error=True)
-    except (SpeedtestException, SystemExit):
-        e = get_exception()
-        # Ignore a successful exit, or argparse exit
-        if getattr(e, 'code', 1) not in (0, 2):
-            msg = '%s' % e
-            if not msg:
-                msg = '%r' % e
-            raise SystemExit('ERROR: %s' % msg)
+    except SpeedtestException:
+        error = get_exception()
+        raise SystemExit('ERROR: %s' % (str(error) or repr(error)))
 
 
 if __name__ == '__main__':
