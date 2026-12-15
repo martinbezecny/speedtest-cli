@@ -6,48 +6,36 @@ This is the `martinbezecny fork <https://github.com/martinbezecny/speedtest-cli>
 of Matt Martz's archived `speedtest-cli <https://github.com/sivel/speedtest-cli>`_.
 See the `changelog <CHANGELOG.md>`_ for changes in 2.2.0.
 
-Run from source
----------------
+Installation
+------------
 
-The script uses the Python standard library. On Arch Linux, install
-``python`` and ``git`` with pacman if needed. Clone the fork and run it
-directly to avoid conflicts with an existing system installation::
+With Git and ``uv`` installed, run this once to install the fork for your
+user account::
 
-    git clone https://github.com/martinbezecny/speedtest-cli.git
-    cd speedtest-cli
-    python3 speedtest.py --version
-    python3 speedtest.py --secure --list
+    uv tool install git+https://github.com/martinbezecny/speedtest-cli.git
 
-For the specific 2.2.0 release, check out the tag with
-``git switch --detach v2.2.0`` in the clone.
+If you already have this repository checked out, run ``uv tool install .``
+from its root instead. If uv reports that the tools directory is missing
+from your PATH, run ``uv tool update-shell`` and open a new terminal.
 
-Install the commands
---------------------
+Usage
+-----
 
-From the repository root, install the checkout in a virtual environment::
+From any directory, run a full download and upload test with::
 
-    python3 -m venv .venv
-    .venv/bin/python -m pip install .
-    .venv/bin/speedtest-cli --version
+    speedtest
 
-The environment contains both ``speedtest-cli`` and ``speedtest``.
-The original PyPI package has the same name. Installing from this
-checkout selects the fork.
+A full test can use significant data. To list nearby servers without
+running a bandwidth test, use ``speedtest --secure --list``. For a short
+summary or JSON output, run one of these commands::
 
-Run a test
-----------
-
-A bandwidth test can consume significant data. List nearby servers first,
-run a basic test, or request machine-readable output::
-
-    python3 speedtest.py --secure --list
-    python3 speedtest.py --secure --simple
-    python3 speedtest.py --secure --json
+    speedtest --secure --simple
+    speedtest --secure --json
 
 Use ``--server ID`` to select a listed server, ``--exclude ID`` to skip one,
 and ``--single`` to test one connection at a time. Use ``--no-upload`` or
 ``--no-download`` to skip one direction. For all options, run
-``python3 speedtest.py --help``.
+``speedtest --help``.
 
 The ``--secure`` flag selects HTTPS for configuration, directory and
 result submission requests. Individual test servers can advertise HTTP
