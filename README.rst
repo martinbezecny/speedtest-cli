@@ -1,188 +1,98 @@
 speedtest-cli
 =============
 
-Command line interface for testing internet bandwidth using
-speedtest.net
+Measure download speed, upload speed and relative latency from a terminal.
+This is the `martinbezecny fork <https://github.com/martinbezecny/speedtest-cli>`_
+of Matt Martz's archived `speedtest-cli <https://github.com/sivel/speedtest-cli>`_.
+See the `changelog <CHANGELOG.md>`_ for changes in 2.2.0.
 
-Running this fork on Arch Linux
--------------------------------
+Run from source
+---------------
 
-This fork builds on the archived
-`sivel/speedtest-cli <https://github.com/sivel/speedtest-cli>`_.
-Run the checked-out script directly to use the fixes. The package and
-installation links below refer to the original project.
+The script uses the Python standard library. On Arch Linux, install
+``python`` and ``git`` with pacman if needed. Clone the fork and run it
+directly to avoid conflicts with an existing system installation::
 
-With Python 3 installed, run these commands from the repository root::
-
+    git clone https://github.com/martinbezecny/speedtest-cli.git
+    cd speedtest-cli
     python3 speedtest.py --version
-    python3 -W error -m unittest discover -s tests -v
+    python3 speedtest.py --secure --list
 
-The regression suite uses the standard library and a temporary HTTP server
-on 127.0.0.1. It was tested on Arch Linux with Python 3.14.
+For the specific 2.2.0 release, check out the tag with
+``git switch --detach v2.2.0`` in the clone.
 
-To list servers or run a live bandwidth test, respectively::
+Install the commands
+--------------------
+
+From the repository root, install the checkout in a virtual environment::
+
+    python3 -m venv .venv
+    .venv/bin/python -m pip install .
+    .venv/bin/speedtest-cli --version
+
+The environment contains both ``speedtest-cli`` and ``speedtest``.
+The original PyPI package has the same name. Installing from this
+checkout selects the fork.
+
+Run a test
+----------
+
+A bandwidth test can consume significant data. List nearby servers first,
+run a basic test, or request machine-readable output::
 
     python3 speedtest.py --secure --list
     python3 speedtest.py --secure --simple
+    python3 speedtest.py --secure --json
 
-The bandwidth test can use significant data. The ``--secure`` flag selects
-HTTPS for configuration and server directory requests. Individual test
-servers can still advertise HTTP URLs.
+Use ``--server ID`` to select a listed server, ``--exclude ID`` to skip one,
+and ``--single`` to test one connection at a time. Use ``--no-upload`` or
+``--no-download`` to skip one direction. For all options, run
+``python3 speedtest.py --help``.
 
-Selection favors servers with more successful probes, then compares their
-mean latency. For compatibility, the displayed ping is half the mean time
-to receive HTTP response headers for successful probes. Upload accounting
-excludes failed or interrupted requests and caps bytes at the server's
-reported size when available. This can undercount partial transfers.
+The ``--secure`` flag selects HTTPS for configuration, directory and
+result submission requests. Individual test servers can advertise HTTP
+URLs. Only use ``--share`` if you want to submit results for a share link.
+Review output for your public IP address before posting logs or results.
 
-Original project documentation
-------------------------------
+Interpreting results
+--------------------
 
-.. image:: https://img.shields.io/pypi/v/speedtest-cli.svg
-        :target: https://pypi.python.org/pypi/speedtest-cli/
-        :alt: Latest Version
-.. image:: https://img.shields.io/travis/sivel/speedtest-cli.svg
-        :target: https://pypi.python.org/pypi/speedtest-cli/
-        :alt: Travis
-.. image:: https://img.shields.io/pypi/l/speedtest-cli.svg
-        :target: https://pypi.python.org/pypi/speedtest-cli/
-        :alt: License
+The client tries another directory if the nearest automatic candidate
+is more than 100 km away. It keeps the closest available list if all
+directories return distant servers. Selection favors servers with more
+successful probes, then compares their mean latency.
 
-Versions
---------
+For compatibility, the displayed ping is half the mean time to receive
+HTTP response headers for successful probes. It is an estimate used to
+compare servers and can differ from ICMP ping. Upload accounting excludes
+failed or interrupted requests and caps bytes at the server's reported
+size when available. This can undercount partial transfers.
 
-speedtest-cli works with Python 2.4-3.7
-
-.. image:: https://img.shields.io/pypi/pyversions/speedtest-cli.svg
-        :target: https://pypi.python.org/pypi/speedtest-cli/
-        :alt: Versions
-
-Installation
-------------
-
-pip / easy\_install
-~~~~~~~~~~~~~~~~~~~
-
-::
-
-    pip install speedtest-cli
-
-or
-
-::
-
-    easy_install speedtest-cli
-
-Github
-~~~~~~
-
-::
-
-    pip install git+https://github.com/sivel/speedtest-cli.git
-
-or
-
-::
-
-    git clone https://github.com/sivel/speedtest-cli.git
-    cd speedtest-cli
-    python setup.py install
-
-Just download (Like the way it used to be)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-::
-
-    wget -O speedtest-cli https://raw.githubusercontent.com/sivel/speedtest-cli/master/speedtest.py
-    chmod +x speedtest-cli
-
-or
-
-::
-
-    curl -Lo speedtest-cli https://raw.githubusercontent.com/sivel/speedtest-cli/master/speedtest.py
-    chmod +x speedtest-cli
-
-Usage
------
-
-::
-
-    $ speedtest-cli -h
-    usage: speedtest-cli [-h] [--no-download] [--no-upload] [--single] [--bytes]
-                         [--share] [--simple] [--csv]
-                         [--csv-delimiter CSV_DELIMITER] [--csv-header] [--json]
-                         [--list] [--server SERVER] [--exclude EXCLUDE]
-                         [--mini MINI] [--source SOURCE] [--timeout TIMEOUT]
-                         [--secure] [--no-pre-allocate] [--version]
-
-    Command line interface for testing internet bandwidth using speedtest.net.
-    --------------------------------------------------------------------------
-    https://github.com/sivel/speedtest-cli
-
-    optional arguments:
-      -h, --help            show this help message and exit
-      --no-download         Do not perform download test
-      --no-upload           Do not perform upload test
-      --single              Only use a single connection instead of multiple. This
-                            simulates a typical file transfer.
-      --bytes               Display values in bytes instead of bits. Does not
-                            affect the image generated by --share, nor output from
-                            --json or --csv
-      --share               Generate and provide a URL to the speedtest.net share
-                            results image, not displayed with --csv
-      --simple              Suppress verbose output, only show basic information
-      --csv                 Suppress verbose output, only show basic information
-                            in CSV format. Speeds listed in bit/s and not affected
-                            by --bytes
-      --csv-delimiter CSV_DELIMITER
-                            Single character delimiter to use in CSV output.
-                            Default ","
-      --csv-header          Print CSV headers
-      --json                Suppress verbose output, only show basic information
-                            in JSON format. Speeds listed in bit/s and not
-                            affected by --bytes
-      --list                Display a list of speedtest.net servers sorted by
-                            distance
-      --server SERVER       Specify a server ID to test against. Can be supplied
-                            multiple times
-      --exclude EXCLUDE     Exclude a server from selection. Can be supplied
-                            multiple times
-      --mini MINI           URL of the Speedtest Mini server
-      --source SOURCE       Source IP address to bind to
-      --timeout TIMEOUT     HTTP timeout in seconds. Default 10
-      --secure              Use HTTPS instead of HTTP when communicating with
-                            speedtest.net operated servers
-      --no-pre-allocate     Do not pre allocate upload data. Pre allocation is
-                            enabled by default to improve upload performance. To
-                            support systems with insufficient memory, use this
-                            option to avoid a MemoryError
-      --version             Show the version number and exit
-
+JSON and CSV report speeds in bits per second. A requested test with no
+measurable data exits with an error. Scripts should check the exit status
+before parsing the output.
 
 Python API
 ----------
 
-See the `wiki <https://github.com/sivel/speedtest-cli/wiki>`_.
+From the checkout or an environment containing this fork, list the closest
+servers without running a bandwidth test::
 
+    import speedtest
 
-Inconsistency
--------------
+    client = speedtest.Speedtest(secure=True)
+    for server in client.get_closest_servers():
+        print(server['id'], server['name'], server['country'])
 
-It is not a goal of this application to be a reliable latency reporting tool.
+Tests and support
+-----------------
 
-Latency reported by this tool should not be relied on as a value indicative of ICMP
-style latency. It is a relative value used for determining the lowest latency server
-for performing the actual speed test against.
+Run the regression suite with Python 3.10 through 3.14::
 
-There is the potential for this tool to report results inconsistent with Speedtest.net.
-There are several concepts to be aware of that factor into the potential inconsistency:
+    python3 -W error -m unittest discover -s tests -v
 
-1. Speedtest.net has migrated to using pure socket tests instead of HTTP based tests
-2. This application is written in Python
-3. Different versions of Python will execute certain parts of the code faster than others
-4. CPU and Memory capacity and speed will play a large part in inconsistency between
-   Speedtest.net and even other machines on the same network
+Tests use simulated responses and a temporary HTTP server on 127.0.0.1.
+They do not contact Speedtest.net. See `CONTRIBUTING.md <CONTRIBUTING.md>`_
+or `report an issue <https://github.com/martinbezecny/speedtest-cli/issues>`_.
 
-Issues relating to inconsistencies will be closed as wontfix and without
-additional reason or context.
+Distributed under the `Apache License 2.0 <LICENSE>`_.
