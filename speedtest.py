@@ -815,7 +815,8 @@ class HTTPDownloader(threading.Thread):
 
     def run(self):
         try:
-            if (timeit.default_timer() - self.starttime) <= self.timeout:
+            if (not event_is_set(self._shutdown_event) and
+                    (timeit.default_timer() - self.starttime) <= self.timeout):
                 f = self._opener(self.request)
                 while (not event_is_set(self._shutdown_event) and
                         (timeit.default_timer() - self.starttime) <=
@@ -847,17 +848,15 @@ class HTTPUploaderData(object):
 
         self._data = None
 
-        self.total = [0]
+        self.total = 0
 
     def pre_allocate(self):
         chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'
-        multiplier = int(round(int(self.length) / 36.0))
+        multiplier = (self.length + len(chars) - 1) // len(chars)
         IO = BytesIO or StringIO
         try:
             self._data = IO(
-                ('content1=%s' %
-                 (chars * multiplier)[0:int(self.length) - 9]
-                 ).encode()
+                ('content1=' + chars * multiplier)[:self.length].encode()
             )
         except MemoryError:
             raise SpeedtestCLIError(
@@ -875,7 +874,7 @@ class HTTPUploaderData(object):
         if ((timeit.default_timer() - self.start) <= self.timeout and
                 not event_is_set(self._shutdown_event)):
             chunk = self.data.read(n)
-            self.total.append(len(chunk))
+            self.total += len(chunk)
             return chunk
         else:
             raise SpeedtestUploadTimeout()
@@ -921,14 +920,20 @@ class HTTPUploader(threading.Thread):
                     request = build_request(self.request.get_full_url(),
                                             data=request.data.read(self.size))
                     f = self._opener(request)
-                f.read(11)
-                f.close()
-                self.result = sum(self.request.data.total)
-            else:
-                self.result = 0
-        except (IOError, SpeedtestUploadTimeout):
-            self.result = sum(self.request.data.total)
-        except HTTP_ERRORS:
+                try:
+                    reply = f.read(64).strip()
+                finally:
+                    f.close()
+                # A local read can precede a failed send. Count completed
+                # requests only and respect a smaller server acknowledgement.
+                sent = self.request.data.total
+                if reply.startswith('size='.encode()):
+                    size = reply[5:]
+                    if not size.isdigit():
+                        return
+                    sent = min(sent, int(size))
+                self.result = sent
+        except HTTP_ERRORS + (IOError, HTTPException, SpeedtestUploadTimeout):
             self.result = 0
 
 
@@ -1878,7 +1883,8 @@ def shell():
         speedtest = Speedtest(
             source_address=args.source,
             timeout=args.timeout,
-            secure=args.secure
+            secure=args.secure,
+            shutdown_event=shutdown_event
         )
     except (ConfigRetrievalError,) + HTTP_ERRORS:
         printer('Cannot retrieve speedtest configuration', error=True)
