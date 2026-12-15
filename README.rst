@@ -4,6 +4,40 @@ speedtest-cli
 Command line interface for testing internet bandwidth using
 speedtest.net
 
+Running this fork on Arch Linux
+-------------------------------
+
+This fork builds on the archived
+`sivel/speedtest-cli <https://github.com/sivel/speedtest-cli>`_.
+Run the checked-out script directly to use the fixes. The package and
+installation links below refer to the original project.
+
+With Python 3 installed, run these commands from the repository root::
+
+    python3 speedtest.py --version
+    python3 -W error -m unittest discover -s tests -v
+
+The regression suite uses the standard library and a temporary HTTP server
+on 127.0.0.1. It was tested on Arch Linux with Python 3.14.
+
+To list servers or run a live bandwidth test, respectively::
+
+    python3 speedtest.py --secure --list
+    python3 speedtest.py --secure --simple
+
+The bandwidth test can use significant data. The ``--secure`` flag selects
+HTTPS for configuration and server directory requests. Individual test
+servers can still advertise HTTP URLs.
+
+Selection favors servers with more successful probes, then compares their
+mean latency. For compatibility, the displayed ping is half the mean time
+to receive HTTP response headers for successful probes. Upload accounting
+excludes failed or interrupted requests and caps bytes at the server's
+reported size when available. This can undercount partial transfers.
+
+Original project documentation
+------------------------------
+
 .. image:: https://img.shields.io/pypi/v/speedtest-cli.svg
         :target: https://pypi.python.org/pypi/speedtest-cli/
         :alt: Latest Version
