@@ -36,7 +36,8 @@ class TransferTests(unittest.TestCase):
             raise OSError('reset')
 
         self.client._opener.open.side_effect = fail
-        self.client.upload()
+        with self.assertRaisesRegex(speedtest.SpeedtestTransferError, 'Upload'):
+            self.client.upload()
         self.assertEqual(self.client.results.bytes_sent, 0)
 
     def test_acknowledged_upload(self):
@@ -116,10 +117,24 @@ class TransferTests(unittest.TestCase):
     def test_upload_max_larger_than_request_count(self):
         self.client.config['upload_max'] = 5
         self.client._opener.open.return_value = io.BytesIO(b'size=0')
-        self.client.upload()
+        with self.assertRaises(speedtest.SpeedtestTransferError):
+            self.client.upload()
         self.assertEqual(self.client._opener.open.call_count, 1)
 
     def test_zero_duration(self):
         self.client.config['length']['download'] = 0
         self.assertEqual(self.client.download(), 0)
         self.client._opener.open.assert_not_called()
+
+    def test_no_download_data(self):
+        self.client._opener.open.side_effect = OSError('offline')
+        with self.assertRaisesRegex(speedtest.SpeedtestTransferError,
+                                    'Download'):
+            self.client.download()
+        self.assertEqual(self.client.results.bytes_received, 0)
+
+    def test_partial_download_success(self):
+        self.client._opener.open.side_effect = [
+            OSError('offline'), io.BytesIO(b'data'), OSError('reset')]
+        self.assertGreater(self.client.download(threads=1), 0)
+        self.assertEqual(self.client.results.bytes_received, 4)

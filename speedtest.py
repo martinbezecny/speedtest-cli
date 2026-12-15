@@ -75,7 +75,6 @@ try:
         pass
 except ImportError:
     from xml.dom import minidom as DOM
-    from xml.parsers.expat import ExpatError
     ET = None
 
 try:
@@ -306,6 +305,10 @@ class SpeedtestCLIError(SpeedtestException):
 
 class SpeedtestHTTPError(SpeedtestException):
     """Base HTTP exception for this module"""
+
+
+class SpeedtestTransferError(SpeedtestException):
+    """A requested transfer produced no measurable data."""
 
 
 class SpeedtestConfigError(SpeedtestException):
@@ -1155,54 +1158,54 @@ class Speedtest(object):
         uh, e = catch_request(request, opener=self._opener)
         if e:
             raise ConfigRetrievalError(e)
-        configxml_list = []
-
-        stream = get_response_stream(uh)
-
-        while 1:
-            try:
-                configxml_list.append(stream.read(1024))
-            except (OSError, EOFError):
-                raise ConfigRetrievalError(get_exception())
-            if len(configxml_list[-1]) == 0:
-                break
-        stream.close()
-        uh.close()
-
-        if int(uh.code) != 200:
-            return None
-
-        configxml = ''.encode().join(configxml_list)
+        stream = None
+        try:
+            if int(uh.code) != 200:
+                raise ConfigRetrievalError('HTTP %s' % uh.code)
+            stream = get_response_stream(uh)
+            configxml = stream.read()
+        except (IOError, OSError, EOFError, HTTPException):
+            raise ConfigRetrievalError(get_exception())
+        finally:
+            if stream is not None and stream is not uh:
+                stream.close()
+            uh.close()
 
         printer('Config XML:\n%s' % configxml, debug=True)
-
         try:
-            try:
-                root = ET.fromstring(configxml)
-            except ET.ParseError:
-                e = get_exception()
-                raise SpeedtestConfigError(
-                    'Malformed speedtest.net configuration: %s' % e
-                )
-            server_config = root.find('server-config').attrib
-            download = root.find('download').attrib
-            upload = root.find('upload').attrib
-            # times = root.find('times').attrib
-            client = root.find('client').attrib
+            return self._parse_config(configxml)
+        except (SyntaxError, xml.parsers.expat.ExpatError, LookupError,
+                TypeError, ValueError, OverflowError):
+            raise SpeedtestConfigError(
+                'Malformed speedtest.net configuration: %s' % get_exception()
+            )
 
-        except AttributeError:
-            try:
-                root = DOM.parseString(configxml)
-            except ExpatError:
-                e = get_exception()
-                raise SpeedtestConfigError(
-                    'Malformed speedtest.net configuration: %s' % e
-                )
-            server_config = get_attributes_by_tag_name(root, 'server-config')
-            download = get_attributes_by_tag_name(root, 'download')
-            upload = get_attributes_by_tag_name(root, 'upload')
-            # times = get_attributes_by_tag_name(root, 'times')
-            client = get_attributes_by_tag_name(root, 'client')
+    def _parse_config(self, configxml):
+        """Validate all settings before replacing the current configuration."""
+        if ET is not None:
+            root = ET.fromstring(configxml)
+
+            def attributes(tag):
+                node = root.find(tag)
+                if node is None:
+                    raise SpeedtestConfigError(
+                        'Missing configuration section: %s' % tag)
+                return node.attrib
+        else:
+            root = DOM.parseString(configxml)
+
+            def attributes(tag):
+                return get_attributes_by_tag_name(root, tag)
+
+        server_config = attributes('server-config')
+        download = attributes('download')
+        upload = attributes('upload')
+        client = attributes('client')
+        lat, lon = float(client['lat']), float(client['lon'])
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise SpeedtestConfigError('Invalid client coordinates')
+        if not client.get('ip') or not client.get('isp'):
+            raise SpeedtestConfigError('Missing client IP or ISP')
 
         ignore_servers = [
             int(i) for i in server_config['ignoreids'].split(',') if i
@@ -1211,6 +1214,8 @@ class Speedtest(object):
         ratio = int(upload['ratio'])
         upload_max = int(upload['maxchunkcount'])
         up_sizes = [32768, 65536, 131072, 262144, 524288, 1048576, 7340032]
+        if not 1 <= ratio <= len(up_sizes):
+            raise SpeedtestConfigError('Invalid upload ratio')
         sizes = {
             'upload': up_sizes[ratio - 1:],
             'download': [350, 500, 750, 1000, 1500, 2000, 2500,
@@ -1219,7 +1224,7 @@ class Speedtest(object):
 
         size_count = len(sizes['upload'])
 
-        upload_count = int(math.ceil(upload_max / size_count))
+        upload_count = (upload_max + size_count - 1) // size_count
 
         counts = {
             'upload': upload_count,
@@ -1236,6 +1241,11 @@ class Speedtest(object):
             'download': int(download['testlength'])
         }
 
+        for setting in (length, counts, threads):
+            if min(setting.values()) <= 0:
+                raise SpeedtestConfigError('Test settings must be positive')
+
+        self.lat_lon = (lat, lon)
         self.config.update({
             'client': client,
             'ignore_servers': ignore_servers,
@@ -1245,14 +1255,6 @@ class Speedtest(object):
             'length': length,
             'upload_max': upload_count * size_count
         })
-
-        try:
-            self.lat_lon = (float(client['lat']), float(client['lon']))
-        except ValueError:
-            raise SpeedtestConfigError(
-                'Unknown location: lat=%r lon=%r' %
-                (client.get('lat'), client.get('lon'))
-            )
 
         printer('Config:\n%r' % self.config, debug=True)
 
@@ -1597,6 +1599,9 @@ class Speedtest(object):
         self.results.bytes_received, self.results.download = (
             self._run_transfers(requests, make_worker, limit, length, callback)
         )
+        if (length > 0 and not self.results.bytes_received and
+                not event_is_set(self._shutdown_event)):
+            raise SpeedtestTransferError('Download failed: no data received')
         if self.results.download > 100000:
             self.config['threads']['upload'] = 8
         return self.results.download
@@ -1650,6 +1655,9 @@ class Speedtest(object):
         self.results.bytes_sent, self.results.upload = (
             self._run_transfers(requests, make_worker, limit, length, callback)
         )
+        if (length > 0 and not self.results.bytes_sent and
+                not event_is_set(self._shutdown_event)):
+            raise SpeedtestTransferError('Upload failed: no data confirmed')
         return self.results.upload
 
 
@@ -1975,14 +1983,9 @@ def main():
         shell()
     except KeyboardInterrupt:
         printer('\nCancelling...', error=True)
-    except (SpeedtestException, SystemExit):
-        e = get_exception()
-        # Ignore a successful exit, or argparse exit
-        if getattr(e, 'code', 1) not in (0, 2):
-            msg = '%s' % e
-            if not msg:
-                msg = '%r' % e
-            raise SystemExit('ERROR: %s' % msg)
+    except SpeedtestException:
+        error = get_exception()
+        raise SystemExit('ERROR: %s' % (str(error) or repr(error)))
 
 
 if __name__ == '__main__':
