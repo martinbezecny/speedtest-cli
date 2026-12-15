@@ -26,7 +26,8 @@ class TransferTests(unittest.TestCase):
     def test_exact_upload_length(self):
         for size in (32768, 65536, 131072, 262144, 524288, 1048576, 7340032):
             with self.subTest(size=size):
-                data = speedtest.HTTPUploaderData(size, timeit.default_timer(), 5)
+                start = timeit.default_timer()
+                data = speedtest.HTTPUploaderData(size, start, 5)
                 self.assertEqual(len(data.read(size + 1)), size)
 
     def test_failed_upload_does_not_count_buffered_bytes(self):
@@ -78,7 +79,8 @@ class TransferTests(unittest.TestCase):
     @patch('speedtest.Speedtest')
     def test_cli_wires_shutdown_event(self, factory, register):
         factory.side_effect = speedtest.ConfigRetrievalError('offline')
-        with patch('sys.argv', ['speedtest', '--simple']), patch('speedtest.printer'):
+        argv = ['speedtest', '--simple']
+        with patch('sys.argv', argv), patch('speedtest.printer'):
             with self.assertRaises(speedtest.SpeedtestCLIError):
                 speedtest.shell()
             with self.assertRaises(SystemExit):
@@ -93,3 +95,31 @@ class TransferTests(unittest.TestCase):
         self.client._opener.open.side_effect = accept
         self.client.upload()
         self.assertEqual(self.client.results.bytes_sent, 1024)
+
+    def test_worker_failure_is_propagated(self):
+        self.client._opener.open.side_effect = RuntimeError('worker failed')
+        with self.assertRaisesRegex(RuntimeError, 'worker failed'):
+            self.client.download()
+
+    @patch('speedtest.HTTPDownloader.start',
+           side_effect=RuntimeError('start failed'))
+    def test_thread_start_failure(self, start):
+        with self.assertRaisesRegex(RuntimeError, 'start failed'):
+            self.client.download()
+
+    def test_callback_failure_is_propagated(self):
+        self.client._opener.open.return_value = io.BytesIO(b'data')
+        with self.assertRaisesRegex(RuntimeError, 'callback failed'):
+            callback = Mock(side_effect=RuntimeError('callback failed'))
+            self.client.download(callback=callback)
+
+    def test_upload_max_larger_than_request_count(self):
+        self.client.config['upload_max'] = 5
+        self.client._opener.open.return_value = io.BytesIO(b'size=0')
+        self.client.upload()
+        self.assertEqual(self.client._opener.open.call_count, 1)
+
+    def test_zero_duration(self):
+        self.client.config['length']['download'] = 0
+        self.assertEqual(self.client.download(), 0)
+        self.client._opener.open.assert_not_called()

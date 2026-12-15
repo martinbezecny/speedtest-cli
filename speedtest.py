@@ -56,9 +56,7 @@ class FakeShutdownEvent(object):
 DEBUG = False
 _GLOBAL_DEFAULT_TIMEOUT = object()
 PY25PLUS = sys.version_info[:2] >= (2, 5)
-PY26PLUS = sys.version_info[:2] >= (2, 6)
 PY32PLUS = sys.version_info[:2] >= (3, 2)
-PY310PLUS = sys.version_info[:2] >= (3, 10)
 
 # Begin import game to handle Python 2 and Python 3
 try:
@@ -289,11 +287,6 @@ if PY32PLUS:
     etree_iter = ET.Element.iter
 elif PY25PLUS:
     etree_iter = ET_Element.getiterator
-
-if PY26PLUS:
-    thread_is_alive = threading.Thread.is_alive
-else:
-    thread_is_alive = threading.Thread.isAlive
 
 
 def event_is_set(event):
@@ -782,8 +775,6 @@ def print_dots(shutdown_event):
             return
 
         sys.stdout.write('.')
-        if current + 1 == total and end is True:
-            sys.stdout.write('\n')
         sys.stdout.flush()
     return inner
 
@@ -792,14 +783,32 @@ def do_nothing(*args, **kwargs):
     pass
 
 
-class HTTPDownloader(threading.Thread):
+class _TransferThread(threading.Thread):
+    """Report completion even when a transfer raises an unexpected error."""
+
+    completed = None
+    error = None
+
+    def run(self):
+        if self.completed is None:
+            self._transfer()
+            return
+        try:
+            self._transfer()
+        except:  # noqa: E722
+            # Include SystemExit even on Python 2.4, before BaseException.
+            self.error = get_exception()
+        self.completed.put(self)
+
+
+class HTTPDownloader(_TransferThread):
     """Thread class for retrieving a URL"""
 
     def __init__(self, i, request, start, timeout, opener=None,
                  shutdown_event=None):
         threading.Thread.__init__(self)
         self.request = request
-        self.result = [0]
+        self.result = 0
         self.starttime = start
         self.timeout = timeout
         self.i = i
@@ -813,21 +822,23 @@ class HTTPDownloader(threading.Thread):
         else:
             self._shutdown_event = FakeShutdownEvent()
 
-    def run(self):
+    def _transfer(self):
+        if (event_is_set(self._shutdown_event) or
+                timeit.default_timer() - self.starttime > self.timeout):
+            return
         try:
-            if (not event_is_set(self._shutdown_event) and
-                    (timeit.default_timer() - self.starttime) <= self.timeout):
-                f = self._opener(self.request)
+            f = self._opener(self.request)
+            try:
+                deadline = self.starttime + self.timeout
                 while (not event_is_set(self._shutdown_event) and
-                        (timeit.default_timer() - self.starttime) <=
-                        self.timeout):
-                    self.result.append(len(f.read(10240)))
-                    if self.result[-1] == 0:
+                       timeit.default_timer() <= deadline):
+                    chunk = f.read(10240)
+                    if not chunk:
                         break
+                    self.result += len(chunk)
+            finally:
                 f.close()
-        except IOError:
-            pass
-        except HTTP_ERRORS:
+        except HTTP_ERRORS + (IOError, HTTPException):
             pass
 
 
@@ -883,7 +894,7 @@ class HTTPUploaderData(object):
         return self.length
 
 
-class HTTPUploader(threading.Thread):
+class HTTPUploader(_TransferThread):
     """Thread class for putting a URL"""
 
     def __init__(self, i, request, start, size, timeout, opener=None,
@@ -906,7 +917,7 @@ class HTTPUploader(threading.Thread):
         else:
             self._shutdown_event = FakeShutdownEvent()
 
-    def run(self):
+    def _transfer(self):
         request = self.request
         try:
             if ((timeit.default_timer() - self.starttime) <= self.timeout and
@@ -1511,6 +1522,44 @@ class Speedtest(object):
         printer('Best Server:\n%r' % best, debug=True)
         return best
 
+    def _run_transfers(self, requests, make_worker, limit, length, callback):
+        """Schedule bounded transfers and collect only workers that started."""
+        if limit < 1:
+            raise SpeedtestException('Thread count must be positive')
+        completed = Queue()
+        active = set()
+        count = len(requests)
+        total = 0
+        index = 0
+        start = timeit.default_timer()
+        try:
+            while True:
+                while (index < count and len(active) < limit and
+                       not event_is_set(self._shutdown_event) and
+                       timeit.default_timer() - start < length):
+                    worker = make_worker(index, requests[index], start)
+                    worker.completed = completed
+                    worker.start()
+                    active.add(worker)
+                    callback(index, count, start=True)
+                    index += 1
+                if not active:
+                    break
+                worker = completed.get()
+                worker.join()
+                active.remove(worker)
+                if worker.error is not None:
+                    raise worker.error
+                total += worker.result
+                callback(worker.i, count, end=True)
+        finally:
+            for worker in active:
+                worker.join()
+        elapsed = timeit.default_timer() - start
+        if elapsed <= 0:
+            return total, 0.0
+        return total, total * 8.0 / elapsed
+
     def download(self, callback=do_nothing, threads=None):
         """Test download speed against speedtest.net
 
@@ -1524,63 +1573,22 @@ class Speedtest(object):
                 urls.append('%s/random%sx%s.jpg' %
                             (os.path.dirname(self.best['url']), size, size))
 
-        request_count = len(urls)
         requests = []
         for i, url in enumerate(urls):
             requests.append(
                 build_request(url, bump=i, secure=self._secure)
             )
 
-        max_threads = threads or self.config['threads']['download']
-        in_flight = {'threads': 0}
+        length = self.config['length']['download']
 
-        def producer(q, requests, request_count):
-            for i, request in enumerate(requests):
-                thread = HTTPDownloader(
-                    i,
-                    request,
-                    start,
-                    self.config['length']['download'],
-                    opener=self._opener,
-                    shutdown_event=self._shutdown_event
-                )
-                while in_flight['threads'] >= max_threads:
-                    timeit.time.sleep(0.001)
-                thread.start()
-                q.put(thread, True)
-                in_flight['threads'] += 1
-                callback(i, request_count, start=True)
+        def make_worker(i, request, start):
+            return HTTPDownloader(i, request, start, length,
+                                  opener=self._opener,
+                                  shutdown_event=self._shutdown_event)
 
-        finished = []
-
-        def consumer(q, request_count):
-            _is_alive = thread_is_alive
-            while len(finished) < request_count:
-                thread = q.get(True)
-                while _is_alive(thread):
-                    thread.join(timeout=0.001)
-                in_flight['threads'] -= 1
-                finished.append(sum(thread.result))
-                callback(thread.i, request_count, end=True)
-
-        q = Queue(max_threads)
-        prod_thread = threading.Thread(target=producer,
-                                       args=(q, requests, request_count))
-        cons_thread = threading.Thread(target=consumer,
-                                       args=(q, request_count))
-        start = timeit.default_timer()
-        prod_thread.start()
-        cons_thread.start()
-        _is_alive = thread_is_alive
-        while _is_alive(prod_thread):
-            prod_thread.join(timeout=0.001)
-        while _is_alive(cons_thread):
-            cons_thread.join(timeout=0.001)
-
-        stop = timeit.default_timer()
-        self.results.bytes_received = sum(finished)
-        self.results.download = (
-            (self.results.bytes_received / (stop - start)) * 8.0
+        limit = threads or self.config['threads']['download']
+        self.results.bytes_received, self.results.download = (
+            self._run_transfers(requests, make_worker, limit, length, callback)
         )
         if self.results.download > 100000:
             self.config['threads']['upload'] = 8
@@ -1599,11 +1607,10 @@ class Speedtest(object):
             for _ in range(0, self.config['counts']['upload']):
                 sizes.append(size)
 
-        # request_count = len(sizes)
-        request_count = self.config['upload_max']
-
         requests = []
-        for i, size in enumerate(sizes):
+        for size in sizes[:self.config['upload_max']]:
+            if event_is_set(self._shutdown_event):
+                break
             # We set ``0`` for ``start`` and handle setting the actual
             # ``start`` in ``HTTPUploader`` to get better measurements
             data = HTTPUploaderData(
@@ -1624,57 +1631,17 @@ class Speedtest(object):
                 )
             )
 
-        max_threads = threads or self.config['threads']['upload']
-        in_flight = {'threads': 0}
+        length = self.config['length']['upload']
 
-        def producer(q, requests, request_count):
-            for i, request in enumerate(requests[:request_count]):
-                thread = HTTPUploader(
-                    i,
-                    request[0],
-                    start,
-                    request[1],
-                    self.config['length']['upload'],
-                    opener=self._opener,
-                    shutdown_event=self._shutdown_event
-                )
-                while in_flight['threads'] >= max_threads:
-                    timeit.time.sleep(0.001)
-                thread.start()
-                q.put(thread, True)
-                in_flight['threads'] += 1
-                callback(i, request_count, start=True)
+        def make_worker(i, item, start):
+            request, size = item
+            return HTTPUploader(i, request, start, size, length,
+                                opener=self._opener,
+                                shutdown_event=self._shutdown_event)
 
-        finished = []
-
-        def consumer(q, request_count):
-            _is_alive = thread_is_alive
-            while len(finished) < request_count:
-                thread = q.get(True)
-                while _is_alive(thread):
-                    thread.join(timeout=0.001)
-                in_flight['threads'] -= 1
-                finished.append(thread.result)
-                callback(thread.i, request_count, end=True)
-
-        q = Queue(threads or self.config['threads']['upload'])
-        prod_thread = threading.Thread(target=producer,
-                                       args=(q, requests, request_count))
-        cons_thread = threading.Thread(target=consumer,
-                                       args=(q, request_count))
-        start = timeit.default_timer()
-        prod_thread.start()
-        cons_thread.start()
-        _is_alive = thread_is_alive
-        while _is_alive(prod_thread):
-            prod_thread.join(timeout=0.1)
-        while _is_alive(cons_thread):
-            cons_thread.join(timeout=0.1)
-
-        stop = timeit.default_timer()
-        self.results.bytes_sent = sum(finished)
-        self.results.upload = (
-            (self.results.bytes_sent / (stop - start)) * 8.0
+        limit = threads or self.config['threads']['upload']
+        self.results.bytes_sent, self.results.upload = (
+            self._run_transfers(requests, make_worker, limit, length, callback)
         )
         return self.results.upload
 
@@ -1949,6 +1916,8 @@ def shell():
             callback=callback,
             threads=(None, 1)[args.single]
         )
+        if not quiet and not debug:
+            printer('')
         printer('Download: %0.2f M%s/s' %
                 ((results.download / 1000.0 / 1000.0) / args.units[1],
                  args.units[0]),
@@ -1964,6 +1933,8 @@ def shell():
             pre_allocate=args.pre_allocate,
             threads=(None, 1)[args.single]
         )
+        if not quiet and not debug:
+            printer('')
         printer('Upload: %0.2f M%s/s' %
                 ((results.upload / 1000.0 / 1000.0) / args.units[1],
                  args.units[0]),
