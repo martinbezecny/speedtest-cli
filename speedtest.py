@@ -164,7 +164,7 @@ except ImportError:
         ASCII stdout
         """
         def __init__(self, f, **kwargs):
-            buf = FileIO(f.fileno(), 'w')
+            buf = FileIO(f.fileno(), 'w', closefd=False)
             super(_Py3Utf8Output, self).__init__(
                 buf,
                 encoding='utf8',
@@ -973,7 +973,12 @@ class SpeedtestResults(object):
         self.client = client or {}
 
         self._share = None
-        self.timestamp = '%sZ' % datetime.datetime.utcnow().isoformat()
+        if hasattr(datetime, 'timezone'):
+            now = datetime.datetime.now(datetime.timezone.utc)
+            now = now.replace(tzinfo=None)
+        else:
+            now = datetime.datetime.utcnow()
+        self.timestamp = '%sZ' % now.isoformat()
         self.bytes_received = 0
         self.bytes_sent = 0
 
