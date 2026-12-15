@@ -96,3 +96,12 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.client.get_closest_servers()[0]['id'], '1')
         bad.close.assert_called_once()
         good.close.assert_called_once()
+
+    def test_secure_fallback_urls(self):
+        self.client._opener.open.side_effect = OSError('offline')
+        with self.assertRaises(speedtest.ServersRetrievalError):
+            self.client.get_servers()
+        calls = self.client._opener.open.call_args_list
+        self.assertEqual(len(calls), 4)
+        for call in calls:
+            self.assertEqual(call.args[0].type, 'https')
